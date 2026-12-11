@@ -1,7 +1,7 @@
 import React, { useState, useContext, useRef, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useCart } from '../context/CartContext';
-import { getMyAddress, saveMyAddress, deleteAddressById, updateAddressById, createPaymentOrder, verifyPayment, createCodOrder, initiatePayuPayment } from '../services/api';
+import { getMyAddress, saveMyAddress, deleteAddressById, updateAddressById, createPaymentOrder, verifyPayment, createCodOrder, initiatePayuPayment, initiatePineLabsPayment } from '../services/api';
 import ScrollToTop from '../components/ScrollToTop';
 
 const indianStates = [
@@ -70,7 +70,7 @@ export default function AddressForm() {
   const location = useLocation();
   const [showSuccess, setShowSuccess] = useState(false);
   const [showForm, setShowForm] = useState(true);
-  const [paymentMethod, setPaymentMethod] = useState('cod'); // 'cod'
+  const [paymentMethod, setPaymentMethod] = useState('pinelabs'); // 'pinelabs' | 'cod'
   const [isPlacingOrder, setIsPlacingOrder] = useState(false);
   const { cart, cartTotal: total, loadCart, cartLoading } = useCart();
 
@@ -148,6 +148,25 @@ export default function AddressForm() {
         const errorMsg = e?.message || e?.response?.error || 'Failed to place COD order. Please try again.';
         alert(errorMsg);
       } finally {
+        setIsPlacingOrder(false);
+      }
+      return;
+    }
+
+    // Handle Pine Labs Online Payment Gateway
+    if (paymentMethod === 'pinelabs') {
+      try {
+        const res = await initiatePineLabsPayment(orderPayload);
+        if (res && res.success && res.redirectUrl) {
+          localStorage.setItem('lastOrderTotal', priceDetails.total.toString());
+          window.location.href = res.redirectUrl;
+        } else {
+          alert(res?.error || 'Failed to initiate Pine Labs payment. Please try again.');
+          setIsPlacingOrder(false);
+        }
+      } catch (e) {
+        console.error('Pine Labs payment error:', e);
+        alert(e?.message || 'Unable to start Pine Labs payment. Please try another method.');
         setIsPlacingOrder(false);
       }
       return;
@@ -1068,6 +1087,29 @@ export default function AddressForm() {
               <div className="mb-3 sm:mb-4 pb-3 sm:pb-4 border-b-2 border-gray-200">
                 <h4 className="text-black font-semibold mb-2 sm:mb-3 text-xs sm:text-sm">Select Payment Method</h4>
                 <div className="space-y-2">
+
+                  {/* Pine Labs Online Payment */}
+                  <label className={`flex items-center gap-2 sm:gap-3 p-2.5 sm:p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
+                    paymentMethod === 'pinelabs'
+                      ? 'border-pink-500 bg-pink-50/50 shadow-sm'
+                      : 'border-gray-200 hover:border-gray-300 bg-white'
+                  }`}>
+                    <input
+                      type="radio"
+                      name="paymentMethod"
+                      value="pinelabs"
+                      checked={paymentMethod === 'pinelabs'}
+                      onChange={(e) => setPaymentMethod(e.target.value)}
+                      className="w-4 h-4 text-pink-500 focus:ring-pink-500 flex-shrink-0 accent-pink-500"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="font-bold text-xs sm:text-sm text-gray-900">Online Payment (Pine Labs)</div>
+                      <div className="text-xs text-gray-500 mt-0.5">UPI, Credit/Debit Cards, NetBanking &amp; Wallets</div>
+                    </div>
+                    <svg className="w-5 h-5 text-pink-600 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z" />
+                    </svg>
+                  </label>
 
                   {/* Cash on Delivery */}
                   <label className={`flex items-center gap-2 sm:gap-3 p-2.5 sm:p-3.5 rounded-xl border-2 cursor-pointer transition-all ${

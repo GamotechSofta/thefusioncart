@@ -20,6 +20,7 @@ const formatAddressBlock = (addr = {}) =>
 const paymentModeLabel = (method) => {
   if (method === 'COD') return 'Cash on Delivery';
   if (method === 'Manual') return 'Manual';
+  if (method === 'PineLabs') return 'Pine Labs (Online)';
   return 'Online';
 };
 
@@ -188,7 +189,7 @@ const Invoice = ({
                     leftLabel="Payment Mode"
                     leftValue={paymentModeLabel(order.paymentMethod)}
                     rightLabel="Order Transaction ID"
-                    rightValue={order.orderTxnId || order.payuTxnId}
+                    rightValue={order.orderTxnId || order.pineLabsPaymentId || order.pineLabsOrderId || order.payuTxnId || order.razorpayPaymentId}
                   />
                 </tbody>
               </table>

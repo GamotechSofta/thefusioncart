@@ -6,6 +6,13 @@ import { Address } from '../models/Address.js';
 import { Product } from '../models/product.js';
 import { User } from '../models/User.js';
 import { sendOrderInvoiceEmail } from '../services/invoiceEmail.service.js';
+import {
+  getPineLabsConfig,
+  createPineLabsCheckoutOrder,
+  getPineLabsOrderById,
+  getPineLabsOrderByReference,
+  extractPineLabsOrderSummary,
+} from '../services/pinelabs.service.js';
 
 const parseRupeeToNumber = (value) => {
   if (typeof value === 'number') return value;
@@ -501,7 +508,7 @@ const renderAutoRedirectHtml = (redirectUrl, message = 'Payment Processing') => 
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="refresh" content="0;url=${redirectUrl}">
-  <title>Shopzen - Payment Status</title>
+  <title>The Fusion Cart - Payment Status</title>
   <style>
     body {
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -542,7 +549,7 @@ const renderAutoRedirectHtml = (redirectUrl, message = 'Payment Processing') => 
   <div class="card">
     <div class="spinner"></div>
     <h2>${message}</h2>
-    <p>Redirecting you to Shopzen, please wait...</p>
+    <p>Redirecting you to The Fusion Cart, please wait...</p>
     <a href="${redirectUrl}">Click here if not redirected automatically</a>
   </div>
   <script>
@@ -669,5 +676,470 @@ export const handlePayuResponse = async (req, res) => {
     const errUrl = `${frontendUrl}/checkout/address?payment=failed&reason=InternalServerError`;
     res.setHeader('Content-Type', 'text/html');
     return res.send(renderAutoRedirectHtml(errUrl, 'Payment Processing Error'));
+  }
+};
+
+/**
+ * Pine Labs Online (Plural v2) Payment Gateway Integration
+ */
+const resolveFrontendBaseUrl = (candidateUrl) => {
+  const defaultFrontend = (process.env.FRONTEND_URL || 'http://localhost:5173').replace(/\/+$/, '');
+  if (candidateUrl && typeof candidateUrl === 'string' && candidateUrl.startsWith('http')) {
+    try {
+      const u = new URL(candidateUrl);
+      if (u.hostname === 'localhost' || u.hostname === '127.0.0.1') {
+        return `${u.protocol}//${u.host}`;
+      }
+      if (defaultFrontend) {
+        const allowed = new URL(defaultFrontend);
+        if (u.hostname === allowed.hostname) {
+          return `${u.protocol}//${u.host}`;
+        }
+      }
+    } catch {}
+  }
+  return defaultFrontend;
+};
+
+const splitCustomerName = (fullName = '') => {
+  const cleaned = String(fullName || '').trim().replace(/\s+/g, ' ');
+  if (!cleaned) return { firstName: 'Customer', lastName: 'User' };
+  const parts = cleaned.split(' ');
+  const firstName = parts[0] || 'Customer';
+  const lastName = parts.slice(1).join(' ') || firstName;
+  return { firstName, lastName };
+};
+
+const normalizeIndianMobile = (phone = '') => {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length >= 10) return digits.slice(-10);
+  return '9999999999';
+};
+
+async function syncPineLabsOrder(order, { pineLabsOrderId, merchantOrderReference } = {}) {
+  const targetOrderId = pineLabsOrderId || order?.pineLabsOrderId;
+  const targetRef = merchantOrderReference || order?.pineLabsMerchantOrderRef;
+
+  let apiResponse = null;
+  if (targetOrderId) {
+    apiResponse = await getPineLabsOrderById(targetOrderId);
+  } else if (targetRef) {
+    apiResponse = await getPineLabsOrderByReference(targetRef);
+  } else {
+    throw new Error('Missing Pine Labs order identifier for status verification');
+  }
+
+  const summary = extractPineLabsOrderSummary(apiResponse);
+
+  if (!order) {
+    return { order: null, summary };
+  }
+
+  const wasAlreadyPaid = order.status === 'paid';
+  if (summary.orderId && !order.pineLabsOrderId) {
+    order.pineLabsOrderId = summary.orderId;
+  }
+  if (summary.paymentId) {
+    order.pineLabsPaymentId = summary.paymentId;
+  }
+  order.pineLabsStatus = summary.status;
+
+  if (summary.isPaid) {
+    order.status = 'paid';
+    order.paymentMethod = 'PineLabs';
+    await order.save();
+
+    if (order.user) {
+      await Cart.updateOne({ user: order.user }, { $set: { items: [] } });
+    }
+
+    if (!wasAlreadyPaid) {
+      sendOrderInvoiceEmail(order._id).catch((err) =>
+        console.error('[PineLabs] Invoice email failed:', err.message)
+      );
+    }
+  } else if (summary.isFailed && !wasAlreadyPaid) {
+    order.status = 'failed';
+    await order.save();
+  } else {
+    await order.save();
+  }
+
+  return { order, summary };
+}
+
+export const initiatePineLabsPayment = async (req, res) => {
+  try {
+    const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { allowedPaymentMethods } = getPineLabsConfig();
+
+    const cart = await Cart.findOne({ user: userId });
+    let rawItems = cart?.items || [];
+
+    if ((!rawItems || rawItems.length === 0) && Array.isArray(req.body?.items) && req.body.items.length > 0) {
+      console.log('[initiatePineLabsPayment] DB cart is empty, using fallback items from request body');
+      rawItems = req.body.items.map((i) => ({
+        product: i.productId || i.product?._id || i.product || i.id,
+        quantity: i.quantity || 1,
+        size: i.size || undefined,
+      }));
+    }
+
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      return res.status(400).json({ error: 'Cart is empty' });
+    }
+
+    const items = await Promise.all(
+      rawItems.map(async (i) => {
+        const product = await findProductById(i.product);
+        if (!product) {
+          throw new Error(`Product ${i.product} not found`);
+        }
+
+        const base = parseRupeeToNumber(
+          product.price ||
+          product.mrp ||
+          product.MRP ||
+          product.get?.('MRP') ||
+          product._doc?.['MRP'] ||
+          0
+        );
+
+        return {
+          product: product._id,
+          quantity: i.quantity,
+          price: base,
+          size: i.size || undefined,
+        };
+      })
+    );
+
+    const { subtotal, shippingCharge, tax, amount: amountNum } = calculateOrderTotals(items);
+    if (!amountNum || amountNum <= 0) {
+      return res.status(400).json({ error: 'Invalid order amount' });
+    }
+
+    let shippingAddress = null;
+    let userPhone = '';
+    let userName = '';
+    let userEmail = '';
+
+    try {
+      const addressId = req.body?.addressId;
+      let addr = null;
+      if (addressId) {
+        addr = await Address.findOne({ _id: addressId, userId });
+      }
+      if (!addr) {
+        addr = await Address.findOne({ userId });
+      }
+      if (addr) {
+        const {
+          fullName,
+          mobileNumber,
+          pincode,
+          locality,
+          address,
+          city,
+          state,
+          landmark,
+          alternatePhone,
+          addressType,
+        } = addr;
+        shippingAddress = {
+          fullName,
+          mobileNumber,
+          pincode,
+          locality,
+          address,
+          city,
+          state,
+          landmark,
+          alternatePhone,
+          addressType,
+        };
+        userName = fullName || '';
+        userPhone = mobileNumber || '';
+      }
+    } catch (err) {
+      console.error('[initiatePineLabsPayment] Error loading address:', err);
+    }
+
+    try {
+      const user = await User.findById(userId);
+      if (user) {
+        if (!userName) userName = user.name || '';
+        if (!userPhone) userPhone = user.phone || user.mobile || '';
+        userEmail = user.email || '';
+      }
+    } catch {}
+
+    const { firstName, lastName } = splitCustomerName(userName);
+    const mobileNumber = normalizeIndianMobile(userPhone);
+    const emailId = userEmail || 'customer@thefusioncart.shop';
+
+    const merchantOrderRef = `TFC_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+    const order = await Order.create({
+      user: userId,
+      items,
+      subtotal,
+      shippingCharge,
+      tax,
+      amount: amountNum,
+      currency: 'INR',
+      status: 'created',
+      paymentMethod: 'PineLabs',
+      pineLabsMerchantOrderRef: merchantOrderRef,
+      pineLabsStatus: 'INITIATING',
+      shippingAddress,
+      store: process.env.STORE_NAME || 'thefusioncart',
+    });
+
+    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+    const host = req.get('host');
+    const backendUrl = (process.env.BACKEND_URL || `${protocol}://${host}`).replace(/\/+$/, '');
+    const frontendBase = resolveFrontendBaseUrl(req.get('origin') || req.get('referer'));
+
+    const callbackQuery = `orderId=${encodeURIComponent(order._id.toString())}&frontend=${encodeURIComponent(frontendBase)}`;
+    const callbackUrl = `${backendUrl}/api/payment/pinelabs/callback?${callbackQuery}`;
+    const failureCallbackUrl = `${backendUrl}/api/payment/pinelabs/callback?${callbackQuery}&outcome=failure`;
+
+    const customerAddress = shippingAddress
+      ? {
+          address1: (shippingAddress.address || shippingAddress.locality || 'India').slice(0, 100),
+          address2: (shippingAddress.locality || shippingAddress.landmark || '').slice(0, 100),
+          pincode: String(shippingAddress.pincode || '110001').replace(/\D/g, '').slice(0, 6) || '110001',
+          city: shippingAddress.city || 'New Delhi',
+          state: shippingAddress.state || 'Delhi',
+          country: 'IN',
+        }
+      : undefined;
+
+    const checkoutPayload = {
+      merchant_order_reference: merchantOrderRef,
+      order_amount: {
+        value: Math.round(amountNum * 100), // minor units (paise)
+        currency: 'INR',
+      },
+      pre_auth: false,
+      integration_mode: 'REDIRECT',
+      allowed_payment_methods: allowedPaymentMethods,
+      notes: `The Fusion Cart Order ${order._id}`,
+      callback_url: callbackUrl,
+      failure_callback_url: failureCallbackUrl,
+      purchase_details: {
+        customer: {
+          email_id: emailId,
+          first_name: firstName,
+          last_name: lastName,
+          customer_id: userId.toString(),
+          mobile_number: mobileNumber,
+          country_code: '91',
+          ...(customerAddress
+            ? {
+                billing_address: customerAddress,
+                shipping_address: customerAddress,
+              }
+            : {}),
+        },
+      },
+    };
+
+    let checkoutResponse;
+    try {
+      checkoutResponse = await createPineLabsCheckoutOrder(checkoutPayload);
+    } catch (apiErr) {
+      await Order.findByIdAndUpdate(order._id, {
+        status: 'failed',
+        pineLabsStatus: 'INIT_FAILED',
+      });
+      console.error('[initiatePineLabsPayment] Pine Labs API error:', apiErr?.message, apiErr?.details || '');
+      return res.status(apiErr?.status && apiErr.status >= 400 && apiErr.status < 500 ? apiErr.status : 502).json({
+        error: apiErr?.message || 'Failed to create Pine Labs checkout session',
+        details: apiErr?.details,
+      });
+    }
+
+    const pineLabsOrderId = checkoutResponse?.order_id || checkoutResponse?.data?.order_id || '';
+    const redirectUrl = checkoutResponse?.redirect_url || checkoutResponse?.data?.redirect_url || '';
+    const token = checkoutResponse?.token || checkoutResponse?.data?.token || '';
+
+    if (!redirectUrl) {
+      await Order.findByIdAndUpdate(order._id, {
+        status: 'failed',
+        pineLabsOrderId,
+        pineLabsStatus: 'NO_REDIRECT_URL',
+      });
+      return res.status(502).json({
+        error: 'Pine Labs did not return a checkout redirect URL',
+        details: checkoutResponse,
+      });
+    }
+
+    order.pineLabsOrderId = pineLabsOrderId;
+    order.pineLabsStatus = 'CREATED';
+    await order.save();
+
+    return res.json({
+      success: true,
+      orderId: order._id,
+      pineLabsOrderId,
+      merchantOrderReference: merchantOrderRef,
+      redirectUrl,
+      token,
+    });
+  } catch (err) {
+    console.error('[initiatePineLabsPayment] Error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to initiate Pine Labs payment' });
+  }
+};
+
+export const handlePineLabsCallback = async (req, res) => {
+  const query = req.query || {};
+  const body = req.body || {};
+  const frontendUrl = resolveFrontendBaseUrl(query.frontend);
+
+  try {
+    const localOrderId = query.orderId || body.orderId || '';
+    const pineLabsOrderId =
+      body.order_id ||
+      body.data?.order_id ||
+      query.order_id ||
+      body.plural_order_id ||
+      query.plural_order_id ||
+      '';
+    const merchantOrderRef =
+      body.merchant_order_reference ||
+      body.data?.merchant_order_reference ||
+      query.merchant_order_reference ||
+      '';
+
+    console.log('[handlePineLabsCallback] Callback received:', {
+      method: req.method,
+      localOrderId,
+      pineLabsOrderId,
+      merchantOrderRef,
+      outcome: query.outcome || body.status || '',
+    });
+
+    let order = null;
+    if (localOrderId) {
+      order = await Order.findById(localOrderId).catch(() => null);
+    }
+    if (!order && pineLabsOrderId) {
+      order = await Order.findOne({ pineLabsOrderId });
+    }
+    if (!order && merchantOrderRef) {
+      order = await Order.findOne({ pineLabsMerchantOrderRef: merchantOrderRef });
+    }
+
+    if (!order && !pineLabsOrderId && !merchantOrderRef) {
+      const failUrl = `${frontendUrl}/checkout/address?payment=failed&reason=${encodeURIComponent('Missing order reference in payment callback')}`;
+      res.setHeader('Content-Type', 'text/html');
+      return res.send(renderAutoRedirectHtml(failUrl, 'Payment Verification Failed'));
+    }
+
+    const { order: updatedOrder, summary } = await syncPineLabsOrder(order, {
+      pineLabsOrderId,
+      merchantOrderReference: merchantOrderRef,
+    });
+
+    if (summary.isPaid) {
+      const oid = updatedOrder?._id || localOrderId || '';
+      const successUrl = oid
+        ? `${frontendUrl}/order-success?method=pinelabs&orderId=${oid}`
+        : `${frontendUrl}/order-success?method=pinelabs`;
+      res.setHeader('Content-Type', 'text/html');
+      return res.send(renderAutoRedirectHtml(successUrl, 'Payment Successful!'));
+    }
+
+    const reason = encodeURIComponent(
+      summary.errorMessage ||
+        (query.outcome === 'failure' ? 'Payment was cancelled or failed' : `Payment status: ${summary.status}`)
+    );
+    const failUrl = `${frontendUrl}/checkout/address?payment=failed&reason=${reason}`;
+    res.setHeader('Content-Type', 'text/html');
+    return res.send(renderAutoRedirectHtml(failUrl, 'Payment Incomplete or Failed'));
+  } catch (err) {
+    console.error('[handlePineLabsCallback] Error:', err);
+    const failUrl = `${frontendUrl}/checkout/address?payment=failed&reason=${encodeURIComponent(err.message || 'Payment verification error')}`;
+    res.setHeader('Content-Type', 'text/html');
+    return res.send(renderAutoRedirectHtml(failUrl, 'Payment Processing Error'));
+  }
+};
+
+export const handlePineLabsWebhook = async (req, res) => {
+  try {
+    const payload = req.body || {};
+    const data = payload.data || payload;
+    const pineLabsOrderId = data.order_id || payload.order_id || '';
+    const merchantOrderRef = data.merchant_order_reference || payload.merchant_order_reference || '';
+
+    console.log('[handlePineLabsWebhook] Event received:', {
+      event_type: payload.event_type || payload.event || '',
+      pineLabsOrderId,
+      merchantOrderRef,
+    });
+
+    let order = null;
+    if (pineLabsOrderId) {
+      order = await Order.findOne({ pineLabsOrderId });
+    }
+    if (!order && merchantOrderRef) {
+      order = await Order.findOne({ pineLabsMerchantOrderRef: merchantOrderRef });
+    }
+
+    if (!order) {
+      return res.status(200).json({ received: true, matched: false });
+    }
+
+    const { summary } = await syncPineLabsOrder(order, {
+      pineLabsOrderId,
+      merchantOrderReference: merchantOrderRef,
+    });
+
+    return res.status(200).json({
+      received: true,
+      matched: true,
+      orderId: order._id,
+      status: summary.status,
+      isPaid: summary.isPaid,
+    });
+  } catch (err) {
+    console.error('[handlePineLabsWebhook] Error:', err);
+    return res.status(500).json({ received: false, error: err.message });
+  }
+};
+
+export const getPineLabsPaymentStatus = async (req, res) => {
+  try {
+    const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    const { orderId } = req.params;
+    const order = await Order.findOne({ _id: orderId, user: userId });
+    if (!order) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
+
+    const { order: updatedOrder, summary } = await syncPineLabsOrder(order);
+    return res.json({
+      success: true,
+      order: updatedOrder,
+      pineLabs: {
+        orderId: summary.orderId,
+        merchantOrderReference: summary.merchantOrderReference,
+        status: summary.status,
+        paymentId: summary.paymentId,
+        isPaid: summary.isPaid,
+        isFailed: summary.isFailed,
+      },
+    });
+  } catch (err) {
+    console.error('[getPineLabsPaymentStatus] Error:', err);
+    return res.status(500).json({ error: err.message || 'Failed to verify Pine Labs payment status' });
   }
 };
